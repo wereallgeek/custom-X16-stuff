@@ -28,6 +28,7 @@ CHRIN       = $FFCF
 CHROUT      = $FFD2
 GETIN       = $FFE4
 READST      = $FFB7
+STOP        = $FFE1
 PLOT        = $FFF0
 SCREEN_MODE = $FF5F
 
@@ -56,6 +57,8 @@ K_DOWN   = $11
 K_DEL    = $14
 K_CR     = $0D
 K_STOP   = $03
+K_LEFT   = $9D
+K_RIGHT  = $1D
 HLINE    = $C0
 
 ; hardware: the EEPROM sits on the same I2C bus as the SMC (SDA = VIA1 PA0, SCL = VIA1 PA1)
@@ -117,6 +120,21 @@ wide:   .res 1              ; 1 = 80 column layout (lists left, summary right)
 rm:     .res 1              ; row multiplier (2 = rows are spaced out on a tall screen)
 rtop:   .res 1              ; first screen row of the layout
 pcolx:  .res 1              ; column offset of the summary panel (40 in the wide layout)
+stopok: .res 1              ; 1 = the KERNAL STOP routine can be used to detect ESC
+p3:     .res 2
+sc0:    .res 1              ; 24 bit work value (big endian like the score in the image)
+sc1:    .res 1
+sc2:    .res 1
+t1:     .res 1
+t2:     .res 1
+esel:   .res 1              ; editor: selected field
+etop:   .res 1              ; editor: first visible field
+fcnt:   .res 1              ; editor: number of fields
+fid:    .res 1              ; editor: field being drawn / changed
+idx:    .res 1              ; editor: item slot
+dsg:    .res 1              ; editor: 0 = add, 1 = subtract
+dstp:   .res 1              ; editor: 0 = normal step, 1 = big step, 2 = fine step
+fsrc:   .res 1              ; 1 = the file to write comes from the editor buffer (tmpimg)
 
 ; ---------------------------------------------------------------------------
 .segment "BSS"
@@ -195,7 +213,7 @@ start:
 	sbc #80
 	lsr a
 	sta lm
-	lda #16				; logical rows used by the wide layout
+	lda #17				; logical rows used by the wide layout
 	bra @rows
 @narrow:
 	lda scrw
@@ -205,7 +223,7 @@ start:
 	lda #0
 @m:	lsr a
 	sta lm
-	lda #27				; logical rows used by the narrow layout
+	lda #28				; logical rows used by the narrow layout
 @rows:	sta tmp
 	lda #1
 	sta rm
@@ -230,6 +248,13 @@ start:
 @r2:	lsr a
 	sta rtop
 
+	stz stopok
+	stz fsrc
+	jsr STOP			; if it already reports "pressed" with no key down, do not trust it
+	beq @nostop
+	lda #1
+	sta stopok
+@nostop:
 	lda #K_CLR
 	jsr putc
 	lda #C_WHITE
@@ -302,7 +327,27 @@ main:
 	beq quit
 	cmp #K_STOP
 	beq quit
+	cmp #'E'
+	bne @m7
+	jsr cmd_edit
 	jmp main
+@m7:	cmp #'A'
+	bne @m8
+	jsr cmd_adv
+	jmp main
+@m8:	cmp #'R'
+	bne @m9
+	lda sel				; reload the selected slot from the EEPROM
+	jsr load_slot
+	lda sel
+	jsr draw_slot
+	jsr draw_panel
+	jsr msg_clear
+	jmp main
+@m9:	cmp #K_CR
+	beq @mx
+	jsr show_key			; unknown key: show its code
+@mx:	jmp main
 
 m_sel:	lda sel
 	pha
@@ -328,8 +373,18 @@ quit:	jsr CLRCHN
 ; wait for a key; letters come back as $41-$5A whatever shift / charset
 getkey:
 @w:	jsr GETIN
+	bne @got
+	lda stopok
 	beq @w
-	cmp #$C1
+	jsr STOP			; Z set = the STOP key (ESC) is down
+	bne @w
+	lda #K_STOP
+	rts
+@got:	cmp #$1B			; ESC as an ASCII code
+	bne @n1
+	lda #K_STOP
+	rts
+@n1:	cmp #$C1
 	bcc @a
 	cmp #$DB
 	bcs @a
@@ -378,8 +433,12 @@ gotoxy:	lda wide
 	ldx #14
 	bra @map
 @w3:	cpx #26
-	bne @map
+	bne @w4
 	ldx #15
+	bra @map
+@w4:	cpx #27
+	bne @map
+	ldx #16
 @map:	txa
 	ldx rm
 	cpx #2
@@ -533,6 +592,8 @@ draw_static:
 	STR s_help1
 	AT 26, 1
 	STR s_help2
+	AT 27, 1
+	STR s_help3
 	rts
 
 hline:	ldx #38
@@ -686,7 +747,14 @@ draw_panel:
 	tax
 	pla
 	jsr prints
-	rts
+	ldx sel
+	lda slotst,x
+	cmp #ST_CORRUPT
+	bcc @ret			; empty / valid: nothing to explain
+	cmp #ST_ERROR
+	bcs @ret
+	jmp diag_slot
+@ret:	rts
 
 @valid:	lda sel
 	jsr setimg
@@ -1817,7 +1885,13 @@ cmd_down:
 	STR s_q_dl
 	jsr confirm
 	bcs @cancel
-@name:	jsr set_default_name
+@name:	jmp down_name
+@cancel:
+	jmp msg_cancel
+
+; the file part of the download; fsrc = 1 writes the editor buffer instead of the slot
+down_name:
+	jsr set_default_name
 	jsr prompt_name
 	bcs @cancel
 	jsr build_fname
@@ -1830,9 +1904,17 @@ cmd_down:
 	STR s_q_over
 	jsr confirm
 	bcs @cancel
-@write:	lda sel
+@write:	lda fsrc
+	beq @fromslot
+	lda #<tmpimg
+	sta p0
+	lda #>tmpimg
+	sta p0+1
+	bra @go
+@fromslot:
+	lda sel
 	jsr setimg
-	jsr write_file
+@go:	jsr write_file
 	bcs @fail
 	jsr draw_panel
 	lda #<m_saved
@@ -1943,7 +2025,11 @@ cmd_up:
 	jsr confirm
 	bcc @write
 	jmp msg_cancel
-@write:	lda #<tmpimg
+@write:	jmp do_write_verify
+
+; write tmpimg to the selected slot, read it back, compare.  Draws the result.
+do_write_verify:
+lda #<tmpimg
 	sta p0
 	lda #>tmpimg
 	sta p0+1
@@ -2047,6 +2133,1010 @@ cmd_erase:
 	ldx #>m_werr
 	jmp show_msg
 
+
+; ---------------------------------------------------------------------------
+; editor (E) and advanced view (A)
+; ---------------------------------------------------------------------------
+; The editor works on a copy of the slot in tmpimg.  S writes it to the slot, F to a file.
+T_NUM   = 0
+T_ENUM  = 1
+T_YN    = 2
+T_SCORE = 3
+T_ITEMS = 4
+T_WORLD = 5
+T_SPOT  = 6                     ; arrival spot on the warp island (world 9)
+ED_ROWS = 7                     ; fields shown at once
+N_FIELDS_1P = 16
+N_FIELDS_2P = 24
+
+; show a key code in the message line (unknown key pressed in the main loop)
+show_key:
+	pha
+	lda #<s_key
+	ldx #>s_key
+	jsr show_msg
+	pla
+	jmp phex
+
+; print A as two hex digits
+phex:	pha
+	lsr a
+	lsr a
+	lsr a
+	lsr a
+	jsr @nib
+	pla
+	and #$0F
+@nib:	clc
+	adc #'0'
+	cmp #('9'+1)
+	bcc @p
+	adc #6
+@p:	jmp putc
+
+; tmpimg = copy of the selected slot
+copy_to_tmp:
+	lda sel
+	jsr setimg
+	lda #<tmpimg
+	sta p1
+	lda #>tmpimg
+	sta p1+1
+	ldy #0
+	lda #2
+	sta cnt
+@l:	lda (p0),y
+	sta (p1),y
+	iny
+	bne @l
+	inc p0+1
+	inc p1+1
+	dec cnt
+	bne @l
+	rts
+
+; checksum of tmpimg: byte 511 = sum of bytes 0..510
+ed_cksum:
+	lda tmpimg+6			; a 1 player game is always Mario's turn
+	cmp #2
+	bcs @sum
+	stz tmpimg+4
+@sum:	lda #<tmpimg
+	sta p0
+	lda #>tmpimg
+	sta p0+1
+	lda #0
+	ldy #0
+@1:	clc
+	adc (p0),y
+	iny
+	bne @1
+	inc p0+1
+@2:	clc
+	adc (p0),y
+	iny
+	cpy #255
+	bne @2
+	sta (p0),y
+	rts
+
+; p2 = tmpimg + offset of field X
+set_p2:	clc
+	lda foff_lo,x
+	adc #<tmpimg
+	sta p2
+	lda foff_hi,x
+	adc #>tmpimg
+	sta p2+1
+	rts
+
+; --- one field --------------------------------------------------------------
+; draw field fid (the cursor is already in place)
+draw_field:
+	ldx fid
+	jsr set_p2
+	lda #C_WHITE
+	jsr putc
+	ldx fid
+	lda flab_lo,x
+	pha
+	lda flab_hi,x
+	tax
+	pla
+	jsr prints
+	lda #23
+	clc
+	adc pcolx
+	jsr padto
+	ldx fid
+	lda ftype,x
+	cmp #T_NUM
+	bne @1
+	lda (p2)
+	jsr pdec3
+	bra @chk
+@1:	cmp #T_WORLD
+	bne @2
+	lda (p2)
+	clc
+	adc #1				; shown 1-based
+	jsr pdec3
+	bra @chk
+@2:	cmp #T_ENUM
+	bne @3
+	jsr show_enum
+	bra @chk
+@3:	cmp #T_YN
+	bne @4
+	lda (p2)
+	beq @no
+	STR s_yes
+	bra @chk
+@no:	STR s_no
+	bra @chk
+@4:	cmp #T_SCORE
+	bne @5
+	jsr show_score
+	bra @chk
+@5:	cmp #T_SPOT
+	bne @6
+	jsr show_spot
+	bra @end
+@6:	STR s_enter
+	bra @end
+@chk:	jsr over_check
+	bcc @end
+	lda #C_RED
+	jsr putc
+	STR s_warn
+@end:	lda #38
+	clc
+	adc pcolx
+	jsr padto
+	lda #RVS_OFF
+	jsr putc
+	lda #C_WHITE
+	jmp putc
+
+; name of the enum value (or ?n when it is not a known one)
+show_enum:
+	ldx fid
+	lda fenum,x
+	asl a
+	tax
+	lda enumtab,x
+	sta p3
+	lda enumtab+1,x
+	sta p3+1
+	ldx fid
+	lda (p2)
+	cmp fmax,x
+	beq @ok
+	bcs @unk
+@ok:	asl a
+	tay
+	lda (p3),y
+	pha
+	iny
+	lda (p3),y
+	tax
+	pla
+	jmp prints
+@unk:	pha
+	lda #'?'
+	jsr putc
+	pla
+	jmp pdec
+
+; the score: 24 bit big endian value, the game shows it times 10
+show_score:
+	lda (p2)
+	sta sc0
+	ldy #1
+	lda (p2),y
+	sta sc1
+	iny
+	lda (p2),y
+	sta sc2
+	lda sc0
+	ora sc1
+	ora sc2
+	sta t2				; 0 = the score is 0
+	stz tmp2			; leading zero suppression
+	ldx #7
+@d:	ldy #0
+@s:	sec
+	lda sc2
+	sbc p10l,x
+	sta t1
+	lda sc1
+	sbc p10m,x
+	pha
+	lda sc0
+	sbc p10h,x
+	bcc @done			; went negative: that digit is finished
+	sta sc0
+	pla
+	sta sc1
+	lda t1
+	sta sc2
+	iny
+	bra @s
+@done:	pla				; (discard)
+	cpy #0
+	bne @pr
+	lda tmp2
+	bne @pr
+	cpx #0
+	bne @nx
+@pr:	lda #1
+	sta tmp2
+	tya
+	clc
+	adc #'0'
+	jsr putc
+@nx:	dex
+	bpl @d
+	lda t2
+	beq @z
+	lda #'0'			; the score is always a multiple of 10
+	jsr putc
+@z:	rts
+
+; carry set = the value is outside what the game normally holds
+over_check:
+	ldx fid
+	lda ftype,x
+	cmp #T_SCORE
+	beq @sc
+	lda (p2)
+	cmp fmax,x
+	beq @no
+	bcs @yes
+@no:	clc
+	rts
+@yes:	sec
+	rts
+@sc:	lda (p2)			; more than 999999 (x10)?
+	cmp #$0F
+	bcc @no
+	bne @yes
+	ldy #1
+	lda (p2),y
+	cmp #$42
+	bcc @no
+	bne @yes
+	iny
+	lda (p2),y
+	cmp #$40
+	bcc @no
+	bra @yes
+
+; change field fid: dsg (0 add / 1 sub), dstp (0 normal, 1 big, 2 fine)
+chg_field:
+	ldx fid
+	jsr set_p2
+	lda fid
+	bne @gen
+	lda tmpimg+6			; NEXT PLAYER: Mario only in a 1 player game, Mario/Luigi in 2 players
+	cmp #2
+	bcc @ret
+	lda (p2)
+	eor #1
+	and #1
+	sta (p2)
+	rts
+@gen:	ldx fid
+	lda ftype,x
+	cmp #T_SPOT
+	bne @n1
+	jmp chg_spot
+@n1:	cmp #T_ITEMS
+	beq @ret
+	cmp #T_SCORE
+	beq @score
+	cmp #T_YN
+	bne @num
+	lda (p2)			; yes/no: toggle
+	beq @on
+	lda #0
+	bra @st
+@on:	lda #1
+@st:	sta (p2)
+@ret:	rts
+@num:	ldx dstp
+	lda stepnum,x
+	sta tmp
+	lda (p2)
+	ldy dsg
+	bne @sub
+	clc
+	adc tmp
+	bcc @ok
+	lda #255
+	bra @ok
+@sub:	sec
+	sbc tmp
+	bcs @ok
+	lda #0
+@ok:	ldx fid
+	ldy ftype,x
+	cpy #T_WORLD
+	bne @cmp
+	cmp #255			; keep the 1-based display below 256
+	bne @cmp
+	lda #254
+@cmp:	cmp (p2)
+	beq @ret
+	sta (p2)
+	ldx fid
+	lda ftype,x
+	cmp #T_WORLD
+	bne @ret
+	jmp reset_world			; another world: the old map state is meaningless
+@score:	lda (p2)
+	sta sc0
+	ldy #1
+	lda (p2),y
+	sta sc1
+	iny
+	lda (p2),y
+	sta sc2
+	ldx dstp
+	lda dsg
+	bne @ssub
+	clc
+	lda sc2
+	adc s24l,x
+	sta sc2
+	lda sc1
+	adc s24m,x
+	sta sc1
+	lda sc0
+	adc #0
+	sta sc0
+	bcc @sw
+	lda #$FF
+	sta sc0
+	sta sc1
+	sta sc2
+	bra @sw
+@ssub:	sec
+	lda sc2
+	sbc s24l,x
+	sta sc2
+	lda sc1
+	sbc s24m,x
+	sta sc1
+	lda sc0
+	sbc #0
+	sta sc0
+	bcs @sw
+	stz sc0
+	stz sc1
+	stz sc2
+@sw:	lda sc0
+	sta (p2)
+	lda sc1
+	ldy #1
+	sta (p2),y
+	lda sc2
+	iny
+	sta (p2),y
+	rts
+
+; a new world: start position for both players, clean map.  Called after World_Num changed.
+reset_world:
+	jsr reset_completions
+	lda tmpimg+5
+	cmp #9
+	bcc @w
+	lda #0				; (not a world the game has: use World 1)
+@w:	tax
+	lda ws_y,x
+	sta t1
+	lda ws_x,x
+	sta t2
+	ldx #1				; player 1 then 0
+@p:	lda t1
+	sta tmpimg+208,x		; World_Map_Y
+	sta tmpimg+214,x		; Map_Previous_Y
+	lda t2
+	sta tmpimg+212,x		; World_Map_X
+	sta tmpimg+218,x		; Map_Previous_X
+	lda #0
+	sta tmpimg+210,x		; XHi
+	sta tmpimg+216,x
+	sta tmpimg+226,x		; scroll positions
+	sta tmpimg+228,x
+	sta tmpimg+230,x
+	sta tmpimg+232,x
+	lda #1
+	sta tmpimg+234,x		; Map_Previous_Dir
+	dex
+	bpl @p
+	stz tmpimg+236			; scroll of the current player
+	stz tmpimg+237
+	lda #<(tmpimg+238)		; map objects, their items and the airship belong to the old map
+	sta p1
+	lda #>(tmpimg+238)
+	sta p1+1
+	lda #0
+	ldy #70
+@o:	sta (p1),y
+	dey
+	bpl @o
+	lda tmpimg+5
+	cmp #8
+	bne @done
+	lda #1				; World 9: first spot of the warp island
+	jsr set_spot
+@done:	lda #<m_reset
+	ldx #>m_reset
+	jmp show_msg
+
+; zero the completed levels of both players (tmpimg offsets 10..137)
+reset_completions:
+	lda #<(tmpimg+10)
+	sta p1
+	lda #>(tmpimg+10)
+	sta p1+1
+	lda #0
+	ldy #127
+@l:	sta (p1),y
+	dey
+	bpl @l
+	rts
+
+
+; --- warp island arrival spots (world 9) ----------------------------------------
+; the three round tiles on the left of the warp zone map, where the warp wind drops the player
+; spot 1: X $40 Y $50 (from worlds 1-3), 2: X $40 Y $70 (4-6), 3: X $80 Y $90 (7-9)
+spot_of:				; A = spot of Mario's current Y (1-3), 0 = somewhere else
+	lda tmpimg+208
+	ldx #2
+@l:	cmp spot_y,x
+	beq @f
+	dex
+	bpl @l
+	lda #0
+	rts
+@f:	txa
+	clc
+	adc #1
+	rts
+
+show_spot:
+	jsr spot_of
+	beq @none
+	jmp pdec3
+@none:	lda #'-'
+	jmp putc
+
+; A = spot 1..3: Mario (and the unused Luigi entry in a 1 player game), current and previous position
+set_spot:
+	tay
+	dey
+	lda spot_y,y
+	sta t1
+	lda spot_x,y
+	sta t2
+	ldx #1				; 1 player game: both entries (Luigi unused)
+	lda tmpimg+6
+	cmp #2
+	bcc @p
+	ldx #0				; 2 players: Luigi's position is never touched
+@p:	lda t1
+	sta tmpimg+208,x
+	sta tmpimg+214,x
+	lda t2
+	sta tmpimg+212,x
+	sta tmpimg+218,x
+	lda #0
+	sta tmpimg+210,x
+	sta tmpimg+216,x
+	dex
+	bpl @p
+	rts
+
+chg_spot:
+	lda tmpimg+5
+	cmp #8				; only in World 9
+	beq @ok
+	lda #<m_spot
+	ldx #>m_spot
+	jmp show_msg
+@ok:	jsr spot_of
+	ldx dsg
+	bne @dn
+	cmp #3
+	bcs @d
+	adc #1				; (carry clear)
+	bra @st
+@dn:	cmp #2
+	bcc @one
+	sbc #1				; (carry set)
+	bra @st
+@one:	lda #1
+	bra @st
+@st:	jmp set_spot
+@d:	rts
+
+; --- the editor window ------------------------------------------------------
+cmd_edit:
+	ldx sel
+	lda slotst,x
+	cmp #ST_VALID
+	beq @go
+	lda #<m_noedit
+	ldx #>m_noedit
+	jmp show_msg
+@go:	jsr copy_to_tmp
+	stz esel
+	stz etop
+	lda #N_FIELDS_1P
+	sta fcnt
+	lda tmpimg+6			; two players: Luigi's fields too
+	cmp #2
+	bne @draw
+	lda #N_FIELDS_2P
+	sta fcnt
+@draw:	jsr draw_edit
+@key:	jsr getkey
+	cmp #K_UP
+	bne @k1
+	lda esel
+	beq @key
+	dec esel
+	jsr escroll
+	bra @draw
+@k1:	cmp #K_DOWN
+	bne @k2
+	lda esel
+	clc
+	adc #1
+	cmp fcnt
+	bcs @key
+	sta esel
+	jsr escroll
+	bra @draw
+@k2:	jsr ed_decode			; arrows, + - = . ,  change the value
+	bcs @chg
+	cmp #K_CR
+	beq @enter
+	cmp #'S'
+	beq @save
+	cmp #'F'
+	beq @file
+	cmp #'A'
+	beq @adv
+	cmp #K_STOP
+	beq @cancel
+	jmp @key
+@enter:	stz dsg				; Enter opens the item list, toggles yes/no fields, nothing else
+	stz dstp
+	ldx esel
+	lda ftype,x
+	cmp #T_YN
+	beq @chg
+	cmp #T_ITEMS
+	beq @items
+	jmp @key
+@items:	lda esel
+	sta fid
+	jsr edit_items
+	jmp @draw
+@chg:	lda esel
+	sta fid
+	jsr chg_field
+	jmp @draw
+@save:	jsr ed_cksum
+	jmp do_write_verify		; writes the slot, verifies, redraws the summary
+@file:	jsr ed_cksum
+	lda #1
+	sta fsrc
+	jsr down_name
+	stz fsrc
+	jmp @draw
+@adv:	jsr adv_show
+	jmp @draw
+@cancel:
+	jmp msg_cancel
+
+; A = key.  carry set = a change key (dsg / dstp set); A is kept
+ed_decode:
+	ldx #10
+@l:	cmp ck_key,x
+	beq @f
+	dex
+	bpl @l
+	clc
+	rts
+@f:	pha
+	lda ck_sg,x
+	sta dsg
+	lda ck_st,x
+	sta dstp
+	pla
+	sec
+	rts
+
+; keep esel inside the window of ED_ROWS fields
+escroll:
+	lda esel
+	cmp etop
+	bcs @a
+	sta etop
+	rts
+@a:	sec
+	sbc etop
+	cmp #ED_ROWS
+	bcc @d
+	lda esel
+	sec
+	sbc #(ED_ROWS-1)
+	sta etop
+@d:	rts
+
+draw_edit:
+	jsr clr_panel
+	AT 12, 1
+	lda #C_YELLOW
+	jsr putc
+	STR s_ed_t
+	lda sel
+	clc
+	adc #'1'
+	jsr putc
+	lda #C_WHITE
+	jsr putc
+	stz cnt
+@r:	lda etop
+	clc
+	adc cnt
+	cmp fcnt
+	bcs @nx
+	sta fid
+	lda #13
+	clc
+	adc cnt
+	tax
+	ldy #1
+	jsr gotoxy
+	lda fid
+	cmp esel
+	bne @n
+	lda #RVS_ON
+	jsr putc
+@n:	jsr draw_field
+@nx:	inc cnt
+	lda cnt
+	cmp #ED_ROWS
+	bne @r
+	AT 20, 1
+	STR s_ed_h1
+	AT 21, 1
+	STR s_ed_h2
+	rts
+
+; --- inventory: 2 rows of 14 slots -------------------------------------------
+edit_items:
+	ldx fid
+	jsr set_p2
+	stz idx
+@draw:	jsr draw_items
+@key:	jsr getkey
+	cmp #K_LEFT
+	bne @1
+	lda idx
+	beq @key
+	dec idx
+	bra @draw
+@1:	cmp #K_RIGHT
+	bne @2
+	lda idx
+	cmp #27
+	bcs @key
+	inc idx
+	bra @draw
+@2:	cmp #K_UP
+	bne @3
+	lda idx
+	cmp #14
+	bcc @key
+	sec
+	sbc #14
+	sta idx
+	bra @draw
+@3:	cmp #K_DOWN
+	bne @4
+	lda idx
+	cmp #14
+	bcs @key
+	clc
+	adc #14
+	sta idx
+	bra @draw
+@4:	cmp #'+'
+	beq @inc
+	cmp #'='
+	beq @inc
+	cmp #'.'
+	beq @inc
+	cmp #'-'
+	beq @dec
+	cmp #','
+	beq @dec
+	cmp #K_CR
+	beq @out
+	cmp #K_STOP
+	bne @key
+@out:	rts
+@inc:	ldy idx
+	lda (p2),y
+	cmp #13				; only the 13 real items (1-13) can be held
+	bcs @key
+	clc
+	adc #1
+	sta (p2),y
+	bra @draw
+@dec:	ldy idx
+	lda (p2),y
+	beq @key
+	cmp #14
+	bcc @dok
+	lda #14				; an invalid value comes back to the last real item
+@dok:	sec
+	sbc #1
+	sta (p2),y
+	jmp @draw
+
+draw_items:
+	jsr clr_panel
+	AT 12, 1
+	lda #C_YELLOW
+	jsr putc
+	ldx fid
+	lda flab_lo,x
+	pha
+	lda flab_hi,x
+	tax
+	pla
+	jsr prints
+	lda #C_WHITE
+	jsr putc
+	stz cnt
+@s:	lda cnt				; row 14 for slots 0-13, row 16 for 14-27
+	cmp #14
+	bcc @r1
+	sbc #14
+	asl a
+	adc #2
+	tay
+	ldx #16
+	bra @pos
+@r1:	asl a
+	adc #2
+	tay
+	ldx #14
+@pos:	jsr gotoxy
+	lda cnt
+	cmp idx
+	bne @nh
+	lda #RVS_ON
+	jsr putc
+@nh:	ldy cnt
+	lda (p2),y
+	beq @empty
+	cmp #14
+	bcc @ok
+	lda #14
+@ok:	tax
+	lda itm_col,x
+	jsr putc
+	lda itm_chr,x
+	bra @pr
+@empty:	lda #C_GRAY
+	jsr putc
+	lda #'.'
+@pr:	jsr putc
+	lda #RVS_OFF
+	jsr putc
+	lda #C_WHITE
+	jsr putc
+	inc cnt
+	lda cnt
+	cmp #28
+	bne @s
+	; the selected slot: number and name
+	AT 18, 1
+	STR s_slot
+	lda idx
+	clc
+	adc #1
+	jsr pdec
+	lda #':'
+	jsr putc
+	lda #' '
+	jsr putc
+	ldy idx
+	lda (p2),y
+	cmp #14
+	bcs @unk
+	asl a
+	tay
+	lda itemnames,y
+	pha
+	iny
+	lda itemnames,y
+	tax
+	pla
+	jsr prints
+	bra @hint
+@unk:	pha
+	lda #C_RED
+	jsr putc
+	STR s_unkitem
+	pla
+	jsr pdec
+	lda #C_WHITE
+	jsr putc
+@hint:	AT 21, 1
+	STR s_it_h
+	rts
+
+
+; --- advanced view: raw values of what is not editable ---------------------------
+cmd_adv:
+	ldx sel
+	lda slotst,x
+	cmp #ST_VALID
+	beq @go
+	lda #<m_noedit
+	ldx #>m_noedit
+	jmp show_msg
+@go:	jsr copy_to_tmp
+	jsr adv_show
+	jmp draw_panel
+
+adv_show:
+	jsr clr_panel
+	AT 12, 1
+	lda #C_YELLOW
+	jsr putc
+	STR s_adv_t
+	lda sel
+	clc
+	adc #'1'
+	jsr putc
+	lda #C_WHITE
+	jsr putc
+	stz cnt
+@r:	lda #13
+	clc
+	adc cnt
+	tax
+	ldy #1
+	jsr gotoxy
+	ldx cnt
+	lda advlab_lo,x
+	pha
+	lda advlab_hi,x
+	tax
+	pla
+	jsr prints
+	lda #17
+	clc
+	adc pcolx
+	jsr padto
+	ldx cnt
+	clc
+	lda advoff_lo,x
+	adc #<tmpimg
+	sta p2
+	lda advoff_hi,x
+	adc #>tmpimg
+	sta p2+1
+	lda advcnt,x
+	sta t1
+	ldy #0
+@b:	lda (p2),y
+	jsr phex
+	lda #' '
+	jsr putc
+	iny
+	cpy t1
+	bne @b
+	inc cnt
+	lda cnt
+	cmp #7
+	bne @r
+	; completed map cells (bits set in each player's map progress)
+	AT 20, 1
+	STR s_adv_done
+	lda #<(tmpimg+10)
+	sta p2
+	lda #>(tmpimg+10)
+	sta p2+1
+	jsr popcnt
+	jsr pdec3
+	lda #' '
+	jsr putc
+	STR s_luigi_l
+	lda #<(tmpimg+74)
+	sta p2
+	lda #>(tmpimg+74)
+	sta p2+1
+	jsr popcnt
+	jsr pdec3
+	AT 21, 1
+	STR s_adv_h
+	jsr getkey
+	rts
+
+; number of bits set in the 64 bytes at p2 (Mario's / Luigi's map progress), saturates at 255
+popcnt:	stz t2
+	ldy #0
+@b:	lda (p2),y
+@l:	beq @nx
+	lsr a
+	bcc @l
+	inc t2
+	bne @l
+	dec t2				; (saturate)
+	bra @l
+@nx:	iny
+	cpy #64
+	bne @b
+	lda t2
+	rts
+
+
+; why is this slot not valid: header bytes and checksum
+diag_slot:
+	lda sel
+	jsr setimg
+	AT 16, 1
+	lda #C_LGRAY
+	jsr putc
+	STR s_hdr
+	ldy #0
+@h:	lda (p0),y
+	jsr phex
+	lda #' '
+	jsr putc
+	iny
+	cpy #8
+	bne @h
+	ldx sel
+	lda slotst,x
+	cmp #ST_CORRUPT
+	bne @d
+	AT 17, 1
+	STR s_sum
+	lda #0				; sum of bytes 0..510 and byte 511
+	ldy #0
+@s1:	clc
+	adc (p0),y
+	iny
+	bne @s1
+	inc p0+1
+@s2:	clc
+	adc (p0),y
+	iny
+	cpy #255
+	bne @s2
+	pha
+	lda (p0),y
+	sta t1
+	pla
+	jsr phex
+	STR s_stored
+	lda t1
+	jsr phex
+@d:	lda #C_WHITE
+	jmp putc
+
 ; ---------------------------------------------------------------------------
 ; data
 ; ---------------------------------------------------------------------------
@@ -2063,7 +3153,8 @@ s_title:    .byte C_YELLOW, "SMB3+ SAVE TOOL", C_WHITE, 0
 s_1p:       .byte C_CYAN, "1 PLAYER", C_WHITE, 0
 s_2p:       .byte C_CYAN, "2 PLAYERS", C_WHITE, 0
 s_help1:    .byte C_LGRAY, "UP/DOWN OR 1-6: CHOOSE A SLOT", C_WHITE, 0
-s_help2:    .byte C_LGRAY, "D DOWNLOAD  U UPLOAD  X ERASE  Q QUIT", C_WHITE, 0
+s_help2:    .byte C_LGRAY, "D DOWNLOAD  U UPLOAD  X ERASE", C_WHITE, 0
+s_help3:    .byte C_LGRAY, "E EDIT  R RELOAD  A ADVANCED  Q QUIT", C_WHITE, 0
 
 s_noee1:    .byte C_RED, "NO EEPROM FOUND.", C_WHITE, 0
 s_noee2:    .byte "THIS CARTRIDGE HAS NO SAVE MEMORY.", 0
@@ -2135,3 +3226,140 @@ m_written:  .byte C_GREEN, "WRITTEN AND VERIFIED", 0
 m_werr:     .byte C_RED, "EEPROM WRITE FAILED", 0
 m_verr:     .byte C_RED, "VERIFY FAILED - WRITE AGAIN", 0
 m_erased:   .byte C_GREEN, "SLOT ERASED", 0
+
+; --- editor data ---------------------------------------------------------------
+; field table: 0-6 general, 7-14 Mario, 15-22 Luigi (only for 2 player games)
+ftype:  .byte T_ENUM, T_WORLD, T_YN, T_YN, T_YN, T_YN, T_YN, T_SPOT
+        .byte T_ENUM, T_NUM, T_NUM, T_SCORE, T_ENUM, T_ENUM, T_ENUM, T_ITEMS
+        .byte T_ENUM, T_NUM, T_NUM, T_SCORE, T_ENUM, T_ENUM, T_ENUM, T_ITEMS
+foff_lo: .byte <4, <5, <220, <221, <222, <223, <309, <208
+        .byte <224, <8, <172, <169, <166, <167, <168, <138
+        .byte <225, <9, <207, <204, <201, <202, <203, <173
+foff_hi: .byte >4, >5, >220, >221, >222, >223, >309, >208
+        .byte >224, >8, >172, >169, >166, >167, >168, >138
+        .byte >225, >9, >207, >204, >201, >202, >203, >173
+; highest value the game normally uses (more gives a warning, but is allowed)
+fmax:   .byte 1, 8, 1, 1, 1, 1, 1, 3
+        .byte 9, 99, 99, 0, 3, 3, 3, 0
+        .byte 9, 99, 99, 0, 3, 3, 3, 0
+fenum:  .byte 0, 0, 0, 0, 0, 0, 0, 0
+        .byte 1, 0, 0, 0, 2, 2, 2, 0
+        .byte 1, 0, 0, 0, 2, 2, 2, 0
+flab_lo: .byte <f_next, <f_world, <f_whistle, <f_anchor, <f_white, <f_coinship, <f_bigq, <f_spot
+        .byte <f_mpow, <f_mlives, <f_mcoins, <f_mscore, <f_mc1, <f_mc2, <f_mc3, <f_mitems
+        .byte <f_lpow, <f_llives, <f_lcoins, <f_lscore, <f_lc1, <f_lc2, <f_lc3, <f_litems
+flab_hi: .byte >f_next, >f_world, >f_whistle, >f_anchor, >f_white, >f_coinship, >f_bigq, >f_spot
+        .byte >f_mpow, >f_mlives, >f_mcoins, >f_mscore, >f_mc1, >f_mc2, >f_mc3, >f_mitems
+        .byte >f_lpow, >f_llives, >f_lcoins, >f_lscore, >f_lc1, >f_lc2, >f_lc3, >f_litems
+
+f_next:    .byte "NEXT PLAYER", 0
+f_world:   .byte "WORLD", 0
+f_whistle: .byte "GOT 1-3 WARP WHISTLE", 0
+f_anchor:  .byte "ANCHOR SET", 0
+f_white:   .byte "WHITE HOUSE EARNED", 0
+f_coinship: .byte "COIN SHIP EARNED", 0
+f_bigq:    .byte "BIG ? BLOCK OPENED", 0
+f_spot:    .byte "WARP SPOT (WORLD 9)", 0
+m_spot:    .byte C_ORANGE, "ONLY WHEN THE WORLD IS 9", 0
+spot_y:    .byte $50, $70, $90
+spot_x:    .byte $40, $40, $80
+f_mpow:    .byte "MARIO MAP POWER-UP", 0
+f_mlives:  .byte "MARIO LIVES", 0
+f_mcoins:  .byte "MARIO COINS", 0
+f_mscore:  .byte "MARIO SCORE", 0
+f_mc1:     .byte "MARIO CARD 1", 0
+f_mc2:     .byte "MARIO CARD 2", 0
+f_mc3:     .byte "MARIO CARD 3", 0
+f_mitems:  .byte "MARIO ITEMS", 0
+f_lpow:    .byte "LUIGI MAP POWER-UP", 0
+f_llives:  .byte "LUIGI LIVES", 0
+f_lcoins:  .byte "LUIGI COINS", 0
+f_lscore:  .byte "LUIGI SCORE", 0
+f_lc1:     .byte "LUIGI CARD 1", 0
+f_lc2:     .byte "LUIGI CARD 2", 0
+f_lc3:     .byte "LUIGI CARD 3", 0
+f_litems:  .byte "LUIGI ITEMS", 0
+
+enumtab: .word en_np, en_pow, en_card
+en_np:   .word n_mario, n_luigi
+en_pow:  .word n_small, n_big, n_fire, n_leaf, n_frog, n_tanooki, n_hammer, n_cloud, n_pwing, n_star
+en_card: .word n_none, n_mush, n_flower, n_star
+n_mario: .byte "MARIO", 0
+n_luigi: .byte "LUIGI", 0
+n_small: .byte "SMALL", 0
+n_big:   .byte "BIG", 0
+n_fire:  .byte "FIRE", 0
+n_leaf:  .byte "LEAF", 0
+n_frog:  .byte "FROG", 0
+n_tanooki: .byte "TANOOKI", 0
+n_hammer: .byte "HAMMER", 0
+n_cloud: .byte "CLOUD", 0
+n_pwing: .byte "P-WING", 0
+n_star:  .byte "STAR", 0
+n_none:  .byte "NONE", 0
+n_mush:  .byte "MUSHROOM", 0
+n_flower: .byte "FLOWER", 0
+
+itemnames: .word i_0, i_1, i_2, i_3, i_4, i_5, i_6, i_7, i_8, i_9, i_10, i_11, i_12, i_13
+i_0:  .byte "EMPTY", 0
+i_1:  .byte "MUSHROOM", 0
+i_2:  .byte "FIRE FLOWER", 0
+i_3:  .byte "LEAF", 0
+i_4:  .byte "FROG SUIT", 0
+i_5:  .byte "TANOOKI SUIT", 0
+i_6:  .byte "HAMMER SUIT", 0
+i_7:  .byte "JUGEM'S CLOUD", 0
+i_8:  .byte "P-WING", 0
+i_9:  .byte "STARMAN", 0
+i_10: .byte "ANCHOR", 0
+i_11: .byte "HAMMER", 0
+i_12: .byte "WARP WHISTLE", 0
+i_13: .byte "MUSIC BOX", 0
+
+; change keys: right left + = - ] [ ; : . ,
+ck_key:  .byte K_RIGHT, K_LEFT, '+', '=', '-', ']', '[', ';', ':', '.', ','
+ck_sg:   .byte 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1
+ck_st:   .byte 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2
+stepnum: .byte 1, 10, 1
+s24l:    .byte $64, $10, $01             ; score steps (stored value): 100, 10000, 1
+s24m:    .byte $00, $27, $00
+; powers of ten 1 .. 10^7 as 24 bit numbers
+p10l:    .byte $01, $0A, $64, $E8, $10, $A0, $40, $80
+p10m:    .byte $00, $00, $00, $03, $27, $86, $42, $96
+p10h:    .byte $00, $00, $00, $00, $00, $01, $0F, $98
+
+; advanced view rows
+advlab_lo: .byte <a_pos, <a_prev, <a_scroll, <a_dir, <a_air, <a_nsp, <a_nsn
+advlab_hi: .byte >a_pos, >a_prev, >a_scroll, >a_dir, >a_air, >a_nsp, >a_nsn
+advoff_lo: .byte <208, <214, <226, <234, <307, <310, <330
+advoff_hi: .byte >208, >214, >226, >234, >307, >310, >330
+advcnt:  .byte 6, 6, 8, 4, 2, 2, 3
+a_pos:   .byte "MAP POSITION", 0
+a_prev:  .byte "PREVIOUS POS.", 0
+a_scroll: .byte "SCROLL", 0
+a_dir:   .byte "LAST DIR/SCROLL", 0
+a_air:   .byte "AIRSHIP", 0
+a_nsp:   .byte "N-SPADE", 0
+a_nsn:   .byte "N-SPADE NEXT", 0
+
+s_ed_t:    .byte "EDIT SLOT ", 0
+s_ed_h1:   .byte C_LGRAY, "ARROWS + - 1   ; ] +10   : [ -10", C_WHITE, 0
+s_ed_h2:   .byte C_LGRAY, "S SLOT F FILE A ADV ESC  ", C_RED, "!", C_LGRAY, " = ODD", C_WHITE, 0
+s_yes:     .byte "YES", 0
+s_no:      .byte "NO", 0
+s_enter:   .byte C_LGRAY, "(ENTER)", C_WHITE, 0
+s_warn:    .byte " !", 0
+s_key:     .byte C_LGRAY, "KEY CODE $", 0
+s_unkitem: .byte "UNKNOWN ", 0
+s_it_h:    .byte C_LGRAY, "ARROWS MOVE  + - CHANGE  ESC BACK", C_WHITE, 0
+s_adv_t:   .byte "ADVANCED (HEX) SLOT ", 0
+s_adv_h:   .byte C_LGRAY, "ANY KEY = BACK", C_WHITE, 0
+s_adv_done: .byte "MAP CLEARS: MARIO ", 0
+s_luigi_l: .byte "LUIGI ", 0
+s_hdr:     .byte "HEADER ", 0
+s_sum:     .byte "SUM ", 0
+s_stored:  .byte "  STORED ", 0
+m_noedit:  .byte C_ORANGE, "ONLY A VALID SAVE CAN BE OPENED", 0
+m_reset:   .byte C_ORANGE, "NEW WORLD: START POSITION, MAP CLEARED", 0
+ws_y:      .byte $40, $A0, $A0, $40, $80, $60, $30, $50, $50   ; Map_Y_Starts of the game, worlds 1-8; World 9 = warp island arrival
+ws_x:      .byte $20, $20, $20, $20, $20, $20, $20, $20, $40   ; start X is always $20; World 9 = warp island arrival

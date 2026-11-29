@@ -10,5 +10,6 @@ SMB3SAVE.PRG: smb3save.o smb3save.cfg
 
 clean:
 	rm -f smb3save.o smb3save.lst smb3save.map SMB3SAVE.PRG
+	find . -maxdepth 1 -name '*:Zone.Identifier' -delete
 
 .PHONY: all clean
